@@ -71,4 +71,3 @@ class IR_RX:
     def close(self):
         self._pin.irq(handler=None)
         self.tim.deinit()
-y
