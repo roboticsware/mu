@@ -383,10 +383,11 @@ def test_online_widget_custom_direct_url(esp_device):
 
     widget = EspOnlineFlasherWidget()
     widget.setup(mm, device_list)
+    assert not hasattr(widget, "btn_load_custom")
     widget.custom_url_edit.setText(
         "https://example.com/custom-tflite-esp32s3.zip"
     )
-    widget._load_custom_source()
+    widget._fetch_versions()
 
     assert widget.board_combo.count() == 1
     assert widget.version_combo.count() == 1
@@ -432,7 +433,7 @@ def test_online_widget_chip_syncs_board_and_version(esp_device):
 
     # When Custom URL is selected, changing Chip should keep Custom URL active
     widget.custom_url_edit.setText("https://example.com/my-custom.bin")
-    widget._load_custom_source()
+    widget._fetch_versions()
     assert widget.board_combo.currentText() == _("Custom URL")
     s2_idx = widget.chip_combo.findData("esp32s2")
     widget.chip_combo.setCurrentIndex(s2_idx)

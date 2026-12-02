@@ -161,8 +161,8 @@ class EspOnlineFlasherWidget(QWidget):
                 "1. Connect your ESP board via USB.<br>"
                 "2. Click <b>Fetch Versions</b> for standard/camera firmware, "
                 "or paste a custom GitHub repo, manifest .json, or direct "
-                ".bin/.zip URL (e.g. TFLite-Micro / Edge Impulse) and click "
-                "<b>Load</b>.<br>"
+                ".bin/.zip URL (e.g. TFLite-Micro / Edge Impulse) first and "
+                "click <b>Fetch Versions</b>.<br>"
                 "3. Select your <b>Board</b>, <b>Version</b>, and <b>Chip</b>.<br>"
                 "4. Click <b>Erase &amp; Flash</b> — single or multi-part "
                 "firmware will be written automatically.<br>"
@@ -184,11 +184,9 @@ class EspOnlineFlasherWidget(QWidget):
         self.custom_url_edit.setPlaceholderText(
             _("GitHub repo, manifest .json, or direct .bin/.zip URL")
         )
-        self.btn_load_custom = QPushButton(_("Load"))
-        self.btn_load_custom.clicked.connect(self._load_custom_source)
+        self.custom_url_edit.returnPressed.connect(self._fetch_versions)
         form.addWidget(custom_label, 0, 0)
-        form.addWidget(self.custom_url_edit, 0, 1)
-        form.addWidget(self.btn_load_custom, 0, 2)
+        form.addWidget(self.custom_url_edit, 0, 1, 1, 2)
 
         # Row 1: board selector
         board_label = QLabel(_("Board:"))
@@ -287,7 +285,6 @@ class EspOnlineFlasherWidget(QWidget):
 
     def _set_busy(self, busy: bool):
         self.btn_fetch.setEnabled(not busy)
-        self.btn_load_custom.setEnabled(not busy)
         self.custom_url_edit.setEnabled(not busy)
         self.btn_flash.setEnabled(not busy)
         self.board_combo.setEnabled(not busy)
@@ -335,9 +332,40 @@ class EspOnlineFlasherWidget(QWidget):
     # -----------------------------------------------------------------------
 
     def _fetch_versions(self):
+        custom_url = self.custom_url_edit.text().strip()
+        if custom_url:
+            clean_path = custom_url.split("?")[0].lower()
+            if clean_path.endswith((".bin", ".zip")):
+                family = infer_chip_family(custom_url)
+                rel = EspFirmwareRelease(
+                    label=_("Custom URL"),
+                    family=family,
+                    version="custom",
+                    url=custom_url,
+                )
+                self._merge_custom_releases([rel])
+                self._log(
+                    _("Loaded custom firmware URL: {}").format(
+                        os.path.basename(clean_path)
+                    )
+                )
+                return
+
+            self._log(_("Loading custom firmware source…"))
+            self.btn_fetch.setEnabled(False)
+            self._custom_thread = QThread()
+            self._custom_worker = _FetchWorker(custom_url=custom_url)
+            self._custom_worker.moveToThread(self._custom_thread)
+            self._custom_thread.started.connect(self._custom_worker.run)
+            self._custom_worker.finished.connect(self._on_custom_fetch_done)
+            self._custom_worker.error.connect(self._on_custom_fetch_error)
+            self._custom_worker.finished.connect(self._custom_thread.quit)
+            self._custom_worker.error.connect(self._custom_thread.quit)
+            self._custom_thread.start()
+            return
+
         self._log(_("Fetching firmware list…"))
         self.btn_fetch.setEnabled(False)
-        self.btn_load_custom.setEnabled(False)
         self.board_combo.setEnabled(False)
         self.board_combo.clear()
         self.version_combo.setEnabled(False)
@@ -356,7 +384,6 @@ class EspOnlineFlasherWidget(QWidget):
     def _on_fetch_done(self, releases):
         self._all_releases = releases
         self.btn_fetch.setEnabled(True)
-        self.btn_load_custom.setEnabled(True)
         if not releases:
             self._log(_("No compatible firmware found."))
             return
@@ -366,43 +393,9 @@ class EspOnlineFlasherWidget(QWidget):
 
     def _on_fetch_error(self, msg):
         self.btn_fetch.setEnabled(True)
-        self.btn_load_custom.setEnabled(True)
         self._log(_("Error fetching versions: {}").format(msg))
 
-    def _load_custom_source(self):
-        url = self.custom_url_edit.text().strip()
-        if not url:
-            self._log(_("Please enter a custom firmware or manifest URL."))
-            return
-
-        clean_path = url.split("?")[0].lower()
-        if clean_path.endswith((".bin", ".zip")):
-            family = infer_chip_family(url)
-            rel = EspFirmwareRelease(
-                label=_("Custom URL"),
-                family=family,
-                version="custom",
-                url=url,
-            )
-            self._merge_custom_releases([rel])
-            self._log(_("Loaded custom firmware URL: {}").format(os.path.basename(clean_path)))
-            return
-
-        self._log(_("Loading custom firmware source…"))
-        self.btn_load_custom.setEnabled(False)
-        self.btn_fetch.setEnabled(False)
-        self._custom_thread = QThread()
-        self._custom_worker = _FetchWorker(custom_url=url)
-        self._custom_worker.moveToThread(self._custom_thread)
-        self._custom_thread.started.connect(self._custom_worker.run)
-        self._custom_worker.finished.connect(self._on_custom_fetch_done)
-        self._custom_worker.error.connect(self._on_custom_fetch_error)
-        self._custom_worker.finished.connect(self._custom_thread.quit)
-        self._custom_worker.error.connect(self._custom_thread.quit)
-        self._custom_thread.start()
-
     def _on_custom_fetch_done(self, releases):
-        self.btn_load_custom.setEnabled(True)
         self.btn_fetch.setEnabled(True)
         if not releases:
             self._log(_("No .bin or .zip firmware found at custom URL."))
@@ -411,7 +404,6 @@ class EspOnlineFlasherWidget(QWidget):
         self._log(_("Loaded {} custom firmware assets.").format(len(releases)))
 
     def _on_custom_fetch_error(self, msg):
-        self.btn_load_custom.setEnabled(True)
         self.btn_fetch.setEnabled(True)
         self._log(_("Error loading custom source: {}").format(msg))
 
