@@ -440,8 +440,14 @@ class SharedMemoryMutex(object):
             pid = struct.unpack("q", self._shared_memory.data()[:8])
             raise MutexError("MUTEX: Mu is already running with pid %d" % pid)
         else:
-            self._shared_memory.create(8)
-            self._shared_memory.data()[:8] = struct.pack("q", os.getpid())
+            if not self._shared_memory.create(8):
+                raise MutexError(
+                    "MUTEX: Could not create shared memory: %s"
+                    % self._shared_memory.errorString()
+                )
+            data = self._shared_memory.data()
+            if data is not None:
+                data[:8] = struct.pack("q", os.getpid())
 
     def release(self):
         self._shared_memory.detach()

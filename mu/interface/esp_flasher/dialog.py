@@ -15,7 +15,7 @@ active mode is "esp".
 import logging
 import os
 
-from mu.qt.QtCore import QObject, QThread, pyqtSignal, Qt
+from mu.qt.QtCore import QEvent, QObject, QThread, pyqtSignal, Qt
 from mu.qt.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -39,6 +39,10 @@ from mu.interface.esp_flasher.fetcher import (
 from mu.interface.esp_flasher.flasher import EspFlasher
 
 logger = logging.getLogger(__name__)
+
+# Keep references to running QThreads/workers until they finish so closing the
+# dialog mid-request never destroys a running QThread (which causes SIGABRT).
+_ACTIVE_THREADS = set()
 
 _CHIP_OPTIONS = [
     ("ESP32-S3", "esp32s3"),
@@ -185,7 +189,7 @@ class EspOnlineFlasherWidget(QWidget):
         self.custom_url_edit.setPlaceholderText(
             _("GitHub repo, manifest .json, or direct .bin/.zip URL")
         )
-        self.custom_url_edit.returnPressed.connect(self._fetch_versions)
+        self.custom_url_edit.installEventFilter(self)
         form.addWidget(custom_label, 0, 0)
         form.addWidget(self.custom_url_edit, 0, 1, 1, 2)
 
@@ -275,6 +279,22 @@ class EspOnlineFlasherWidget(QWidget):
     # -----------------------------------------------------------------------
     # Helpers
     # -----------------------------------------------------------------------
+
+    def eventFilter(self, obj, event):
+        if (
+            obj is getattr(self, "custom_url_edit", None)
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        ):
+            if self.btn_fetch.isEnabled():
+                self._fetch_versions()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _track_thread(self, thread, worker):
+        entry = (thread, worker)
+        _ACTIVE_THREADS.add(entry)
+        thread.finished.connect(lambda: _ACTIVE_THREADS.discard(entry))
 
     def _on_devices_changed(self, *_args):
         """Refresh serial ports automatically when USB devices connect/disconnect."""
@@ -381,6 +401,7 @@ class EspOnlineFlasherWidget(QWidget):
             self._custom_worker.error.connect(self._on_custom_fetch_error)
             self._custom_worker.finished.connect(self._custom_thread.quit)
             self._custom_worker.error.connect(self._custom_thread.quit)
+            self._track_thread(self._custom_thread, self._custom_worker)
             self._custom_thread.start()
             return
 
@@ -399,6 +420,7 @@ class EspOnlineFlasherWidget(QWidget):
         self._fetch_worker.error.connect(self._on_fetch_error)
         self._fetch_worker.finished.connect(self._fetch_thread.quit)
         self._fetch_worker.error.connect(self._fetch_thread.quit)
+        self._track_thread(self._fetch_thread, self._fetch_worker)
         self._fetch_thread.start()
 
     def _on_fetch_done(self, releases):
@@ -518,6 +540,7 @@ class EspOnlineFlasherWidget(QWidget):
         self._flash_worker.log.connect(self._log)
         self._flash_worker.finished.connect(self._on_flash_done)
         self._flash_worker.finished.connect(self._flash_thread.quit)
+        self._track_thread(self._flash_thread, self._flash_worker)
         self._flash_thread.start()
 
     def _on_progress(self, downloaded: int, total: int):

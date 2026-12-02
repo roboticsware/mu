@@ -339,7 +339,10 @@ class EspFlasher:
         We capture stdout/stderr by monkey-patching sys.stdout/stderr
         so progress messages flow to the log callback.
         """
-        import esptool
+        try:
+            import esptool
+        except ImportError:
+            from mu.contrib import esptool
         import io
 
         if log_cb:
