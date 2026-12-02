@@ -1000,6 +1000,7 @@ class PackageDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.pip_queue = []
+        self.cancelled = False
 
     def setup(self, to_remove, to_add):
         """
@@ -1016,9 +1017,12 @@ class PackageDialog(QDialog):
         self.text_area.setLineWrapMode(QPlainTextEdit.NoWrap)
         widget_layout.addWidget(self.text_area)
         # Buttons.
-        self.button_box = QDialogButtonBox(QDialogButtonBox.Ok)
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
         self.button_box.button(QDialogButtonBox.Ok).setEnabled(False)
         self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.cancel)
         widget_layout.addWidget(self.button_box)
 
         #
@@ -1036,6 +1040,8 @@ class PackageDialog(QDialog):
         """
         Run the next pip command, finishing if there is none.
         """
+        if self.cancelled:
+            return
         if self.pip_queue:
             command, packages = self.pip_queue.pop()
             self.run_pip(command, packages)
@@ -1048,6 +1054,26 @@ class PackageDialog(QDialog):
         """
         self.text_area.appendPlainText("\nFINISHED")
         self.button_box.button(QDialogButtonBox.Ok).setEnabled(True)
+        self.button_box.button(QDialogButtonBox.Cancel).setEnabled(False)
+
+    def cancel(self):
+        """
+        Cancel any running or queued pip commands.
+        """
+        if self.cancelled:
+            return
+        self.cancelled = True
+        self.pip_queue.clear()
+        if getattr(venv, "pip", None) and getattr(venv.pip, "process", None):
+            venv.pip.process.kill()
+        self.text_area.appendPlainText("\nCANCELLED")
+        self.button_box.button(QDialogButtonBox.Cancel).setEnabled(False)
+        self.button_box.button(QDialogButtonBox.Ok).setEnabled(True)
+
+    def closeEvent(self, event):
+        if not self.button_box.button(QDialogButtonBox.Ok).isEnabled():
+            self.cancel()
+        super().closeEvent(event)
 
     def run_pip(self, command, packages):
         """

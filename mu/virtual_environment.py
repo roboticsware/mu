@@ -257,6 +257,12 @@ class Process(QObject):
     def _finished(self):
         self.finished.emit()
 
+    def kill(self):
+        """Kill the running QProcess if it is active."""
+        process = getattr(self, "process", None)
+        if process is not None and process.state() != QProcess.NotRunning:
+            process.kill()
+
 
 class Pip(object):
     """
