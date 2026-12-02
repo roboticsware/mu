@@ -147,6 +147,7 @@ class EspOnlineFlasherWidget(QWidget):
 
     def setup(self, mode, device_list):
         self._mode = mode
+        self._device_list = device_list
         self._releases = []     # List[EspFirmwareRelease]
         self._all_releases = [] # all fetched releases (for filtering)
 
@@ -258,15 +259,30 @@ class EspOnlineFlasherWidget(QWidget):
         self.log_area.setMaximumHeight(160)
         layout.addWidget(self.log_area)
 
-        # Initialize ports after button is created
+        # Initialize ports after button is created and listen for hot-plug events
         self._populate_ports(device_list)
+        for sig_name in (
+            "device_connected",
+            "device_disconnected",
+            "rowsInserted",
+            "rowsRemoved",
+            "modelReset",
+        ):
+            sig = getattr(device_list, sig_name, None)
+            if sig is not None:
+                sig.connect(self._on_devices_changed)
 
     # -----------------------------------------------------------------------
     # Helpers
     # -----------------------------------------------------------------------
 
+    def _on_devices_changed(self, *_args):
+        """Refresh serial ports automatically when USB devices connect/disconnect."""
+        self._populate_ports(self._device_list)
+
     def _populate_ports(self, device_list):
-        """Populate the port combo from the device list."""
+        """Populate the port combo from the device list, preserving selection."""
+        prev_port = self.port_combo.currentData()
         self.port_combo.clear()
         if device_list:
             for device in device_list:
@@ -274,6 +290,10 @@ class EspOnlineFlasherWidget(QWidget):
                     getattr(device, "name", device.port), device.port
                 )
                 self.port_combo.addItem(label, userData=device.port)
+        if prev_port:
+            idx = self.port_combo.findData(prev_port)
+            if idx >= 0:
+                self.port_combo.setCurrentIndex(idx)
         self._update_flash_button()
 
     def _update_flash_button(self):

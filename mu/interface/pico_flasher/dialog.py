@@ -11,7 +11,7 @@ This widget is inserted as a tab in AdminDialog when the active mode is
 import logging
 import os
 
-from mu.qt.QtCore import QObject, QThread, pyqtSignal, Qt
+from mu.qt.QtCore import QObject, QThread, QTimer, pyqtSignal, Qt
 from mu.qt.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -185,8 +185,23 @@ class PicoFirmwareFlasherWidget(QWidget):
         self.log_area.setMaximumHeight(160)
         layout.addWidget(self.log_area)
 
-        # Init drive state
+        # Init drive state and auto-poll for BOOTSEL drive hot-plug
+        self._busy = False
         self._refresh_drive()
+        self._drive_timer = QTimer(self)
+        self._drive_timer.setInterval(1500)
+        self._drive_timer.timeout.connect(self._poll_drive)
+        self._drive_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, "_drive_timer") and not self._drive_timer.isActive():
+            self._drive_timer.start()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if hasattr(self, "_drive_timer") and self._drive_timer.isActive():
+            self._drive_timer.stop()
 
     # -----------------------------------------------------------------------
     # Slots
@@ -226,8 +241,15 @@ class PicoFirmwareFlasherWidget(QWidget):
         self.btn_fetch.setEnabled(True)
         self._log(_("Error fetching versions: {}").format(msg))
 
-    def _refresh_drive(self):
+    def _poll_drive(self):
+        if self._busy:
+            return
+        self._refresh_drive(only_if_changed=True)
+
+    def _refresh_drive(self, only_if_changed: bool = False):
         drive = PicoDriveDetector().find_drive()
+        if only_if_changed and drive == self._drive_path:
+            return
         self._drive_path = drive
         if drive:
             self.drive_status.setText(str(drive))
@@ -299,6 +321,7 @@ class PicoFirmwareFlasherWidget(QWidget):
         self.btn_flash.setEnabled(can_flash)
 
     def _set_busy(self, busy: bool):
+        self._busy = busy
         self.btn_fetch.setEnabled(not busy)
         self.btn_refresh_drive.setEnabled(not busy)
         self.btn_flash.setEnabled(not busy)

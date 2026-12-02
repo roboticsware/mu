@@ -438,3 +438,31 @@ def test_online_widget_chip_syncs_board_and_version(esp_device):
     s2_idx = widget.chip_combo.findData("esp32s2")
     widget.chip_combo.setCurrentIndex(s2_idx)
     assert widget.board_combo.currentText() == _("Custom URL")
+
+
+def test_online_widget_auto_refreshes_ports(esp_device):
+    editor = mock.MagicMock()
+    view = mock.MagicMock()
+    mm = ESPMode(editor, view)
+    modes = mock.MagicMock()
+    device_list = mu.logic.DeviceList(modes)
+
+    # Open flasher BEFORE plugging in any USB device
+    widget = EspOnlineFlasherWidget()
+    widget.setup(mm, device_list)
+    widget.custom_url_edit.setText("https://example.com/custom-s3.bin")
+    widget._fetch_versions()
+
+    assert widget.port_combo.count() == 0
+    assert not widget.btn_flash.isEnabled()
+
+    # Plug in USB device -> port list auto-refreshes & Flash button enables
+    device_list.add_device(esp_device)
+    assert widget.port_combo.count() == 1
+    assert widget.port_combo.currentData() == esp_device.port
+    assert widget.btn_flash.isEnabled()
+
+    # Unplug USB device -> port list clears & Flash button disables
+    device_list.remove_device(esp_device)
+    assert widget.port_combo.count() == 0
+    assert not widget.btn_flash.isEnabled()
