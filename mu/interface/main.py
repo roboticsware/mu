@@ -71,6 +71,7 @@ from mu.interface.panes import (
     PlotterPane,
     SnekREPLPane,
     CameraPane,
+    AudioPane,
 )
 from mu.interface.editor import EditorPane
 from mu.interface.widgets import DeviceSelector
@@ -343,6 +344,8 @@ class Window(QMainWindow):
     plotter = None
     camera = None
     camera_pane = None
+    audio = None
+    audio_pane = None
     zooms = ("xs", "s", "m", "l", "xl", "xxl", "xxxl")  # levels of zoom.
     zoom_position = 2  # current level of zoom (as position in zooms tuple).
 
@@ -364,6 +367,7 @@ class Window(QMainWindow):
         self._plotter_area = 0
         self._repl_area = 0
         self._camera_area = 0
+        self._audio_area = 0
         self._runner_area = 0
         self.progress = None
 
@@ -886,6 +890,25 @@ class Window(QMainWindow):
         self.addDockWidget(area, self.camera)
         self.camera_pane.set_theme(self.theme)
 
+    def add_audio(self, audio_pane, name):
+        """
+        Adds the referenced audio waveform monitor pane to the application.
+        """
+        self.audio_pane = audio_pane
+        self.audio = QDockWidget(_("{}").format(name))
+        self.audio.setWidget(audio_pane)
+        self.audio.setFeatures(
+            QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable
+        )
+        self.audio.setAllowedAreas(
+            Qt.BottomDockWidgetArea
+            | Qt.LeftDockWidgetArea
+            | Qt.RightDockWidgetArea
+        )
+        area = self._audio_area or Qt.RightDockWidgetArea
+        self.addDockWidget(area, self.audio)
+        self.audio_pane.set_theme(self.theme)
+
     def add_python3_runner(
         self,
         interpreter,
@@ -1104,6 +1127,22 @@ class Window(QMainWindow):
             self.camera.setParent(None)
             self.camera.deleteLater()
             self.camera = None
+
+    def remove_audio(self):
+        """
+        Removes the audio waveform monitor pane from the application.
+        """
+        if getattr(self, "audio", None):
+            self._audio_area = self.dockWidgetArea(self.audio)
+            if self.audio_pane is not None:
+                try:
+                    self.audio_pane.disconnect_wifi()
+                except Exception:
+                    pass
+                self.audio_pane = None
+            self.audio.setParent(None)
+            self.audio.deleteLater()
+            self.audio = None
 
     def remove_python_runner(self):
         """

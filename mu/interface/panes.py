@@ -231,6 +231,7 @@ class MicroPythonREPLPane(QTextEdit):
 """
     camera_frame_received = pyqtSignal(bytes)
     wifi_stream_detected = pyqtSignal(str)
+    audio_stream_detected = pyqtSignal(str)
     """
 
     This widget represents a REPL client connected to a device running
@@ -507,6 +508,17 @@ class MicroPythonREPLPane(QTextEdit):
                 if m:
                     stream_url = m.group(1).rstrip(".")
                     self.wifi_stream_detected.emit(stream_url)
+            except Exception:
+                pass
+
+        # Check for Wi-Fi audio stream announce from ESP32
+        if b"[Audio] Starting WiFi audio stream at " in data:
+            try:
+                text_peek = data.decode("latin1", "replace")
+                m = re.search(r"\[Audio\] Starting WiFi audio stream at (http://[^\s]+)", text_peek)
+                if m:
+                    audio_url = m.group(1).rstrip(".")
+                    self.audio_stream_detected.emit(audio_url)
             except Exception:
                 pass
 
@@ -1296,6 +1308,350 @@ class CameraPane(QWidget):
         else:
             self.setStyleSheet("background-color: #f7f7f7; color: #222222;")
             self.video_label.setStyleSheet("background-color: #000000; border-radius: 4px; color: #aaa;")
+
+
+class WifiAudioWorker(QThread):
+    """
+    Background worker thread that receives continuous 16-bit mono WAV PCM audio
+    from an ESP32 INMP441 HTTP stream (default port 8081) in pure monitor mode.
+    """
+
+    pcm_received = pyqtSignal(bytes)
+    connection_status = pyqtSignal(bool, str)
+
+    def __init__(self, url):
+        super().__init__()
+        self.url = url.strip()
+        if not self.url.startswith("http://") and not self.url.startswith("https://"):
+            self.url = "http://" + self.url
+        self._running = True
+        self._response = None
+
+    def stop(self):
+        self._running = False
+        resp = self._response
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        self.wait(1000)
+
+    def run(self):
+        import requests
+        try:
+            self.connection_status.emit(True, "Connecting…")
+            with requests.get(self.url, stream=True, timeout=8) as response:
+                self._response = response
+                if response.status_code != 200:
+                    self.connection_status.emit(False, f"HTTP Error {response.status_code}")
+                    return
+                self.connection_status.emit(True, "Connected")
+
+                # Skip 44-byte RIFF/WAVE header if present
+                header_skipped = False
+                pending = b""
+                for chunk in response.iter_content(chunk_size=1024):
+                    if not self._running:
+                        break
+                    if not chunk:
+                        continue
+                    pending += chunk
+                    if not header_skipped:
+                        if len(pending) < 44:
+                            continue
+                        if pending.startswith(b"RIFF"):
+                            pending = pending[44:]
+                        header_skipped = True
+
+                    # Emit even-length 16-bit PCM frames
+                    even_len = len(pending) & ~1
+                    if even_len >= 256:
+                        self.pcm_received.emit(pending[:even_len])
+                        pending = pending[even_len:]
+        except Exception as e:
+            if self._running:
+                self.connection_status.emit(False, str(e))
+        finally:
+            self._response = None
+
+
+class _WaveformCanvas(QWidget):
+    """
+    Lightweight pure-Qt oscilloscope canvas rendering real-time PCM waveforms
+    and a smoothed RMS level meter for INMP441 microphone monitoring.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(280, 110)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._samples = deque([0.0] * 512, maxlen=512)
+        self._rms = 0.0
+        self._has_signal = False
+        self._bg_color = QColor("#12161c")
+        self._grid_color = QColor("#26303d")
+        self._wave_color = QColor("#26c6da")
+        self._text_color = QColor("#8899aa")
+
+    def set_theme(self, theme):
+        if theme == "night":
+            self._bg_color = QColor("#12161c")
+            self._grid_color = QColor("#26303d")
+            self._wave_color = QColor("#26c6da")
+            self._text_color = QColor("#8899aa")
+        else:
+            self._bg_color = QColor("#161b22")
+            self._grid_color = QColor("#2b3440")
+            self._wave_color = QColor("#00e5ff")
+            self._text_color = QColor("#9aa8b8")
+        self.update()
+
+    def push_samples(self, normalized_samples, rms):
+        self._has_signal = True
+        self._samples.extend(normalized_samples)
+        self._rms = self._rms * 0.6 + rms * 0.4
+        self.update()
+
+    def reset(self):
+        self._has_signal = False
+        self._samples = deque([0.0] * 512, maxlen=512)
+        self._rms = 0.0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w = self.width()
+        h = self.height()
+
+        # Rounded dark oscilloscope background
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self._bg_color)
+        painter.drawRoundedRect(0, 0, w, h, 4, 4)
+
+        meter_h = 8
+        wave_h = max(20, h - meter_h - 8)
+        mid_y = wave_h / 2.0
+
+        # Subtle grid lines
+        painter.setPen(QPen(self._grid_color, 1))
+        painter.drawLine(4, int(mid_y), w - 4, int(mid_y))
+        painter.drawLine(4, int(wave_h * 0.25), w - 4, int(wave_h * 0.25))
+        painter.drawLine(4, int(wave_h * 0.75), w - 4, int(wave_h * 0.75))
+
+        if not self._has_signal:
+            painter.setPen(self._text_color)
+            painter.drawText(
+                self.rect(),
+                Qt.AlignCenter,
+                _("Waiting for audio stream…"),
+            )
+            painter.end()
+            return
+
+        # Draw waveform polyline
+        samples = list(self._samples)
+        n = len(samples)
+        if n >= 2:
+            painter.setPen(QPen(self._wave_color, 1.5))
+            usable_w = max(1, w - 8)
+            amp = (wave_h * 0.44)
+            step = max(1, n // usable_w)
+            prev_x = 4
+            prev_y = int(mid_y - max(-1.0, min(1.0, samples[0])) * amp)
+            for idx in range(step, n, step):
+                x = 4 + int((idx / float(n - 1)) * usable_w)
+                val = max(-1.0, min(1.0, samples[idx]))
+                y = int(mid_y - val * amp)
+                painter.drawLine(prev_x, prev_y, x, y)
+                prev_x, prev_y = x, y
+
+        # Bottom RMS volume meter bar
+        bar_y = h - meter_h - 3
+        bar_w = max(1, w - 8)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#222b36"))
+        painter.drawRoundedRect(4, bar_y, bar_w, meter_h, 3, 3)
+
+        level = min(1.0, self._rms * 2.5)
+        fill_w = int(bar_w * level)
+        if fill_w > 0:
+            if level > 0.8:
+                bar_col = QColor("#ef5350")
+            elif level > 0.45:
+                bar_col = QColor("#ffca28")
+            else:
+                bar_col = QColor("#26a69a")
+            painter.setBrush(bar_col)
+            painter.drawRoundedRect(4, bar_y, fill_w, meter_h, 3, 3)
+
+        painter.end()
+
+
+class AudioPane(QWidget):
+    """
+    Live INMP441 Audio Waveform Monitor Docking Pane (pure read-only visualizer).
+    Displays real-time PCM oscilloscope waveform and dB volume meter from an
+    ESP32 Wi-Fi WAV stream (:8081) while student Python 3 code runs its own AI brain.
+    """
+
+    def __init__(self, parent=None, theme="day"):
+        super().__init__(parent)
+        self.setObjectName("audiopane")
+        self.wifi_worker = None
+        self.wifi_url = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        # Header status bar
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        self.lbl_status = QLabel(_("● Audio: Idle"))
+        self.lbl_status.setStyleSheet("font-weight: bold; color: #1565c0; font-size: 11px;")
+        self.lbl_level = QLabel("16 kHz | -- dB")
+        self.lbl_level.setStyleSheet("color: #777; font-size: 11px; font-weight: bold;")
+
+        header.addWidget(self.lbl_status)
+        header.addStretch()
+        header.addWidget(self.lbl_level)
+        layout.addLayout(header)
+
+        # Wi-Fi connection bar
+        wifi_bar = QHBoxLayout()
+        wifi_bar.setContentsMargins(0, 0, 0, 0)
+        wifi_bar.setSpacing(4)
+
+        lbl_wifi = QLabel(_("Audio:"))
+        lbl_wifi.setStyleSheet("font-size: 11px; font-weight: bold; color: #555;")
+        self.txt_wifi_url = QLineEdit()
+        self.txt_wifi_url.setPlaceholderText("http://192.168.x.x:8081/")
+        self.txt_wifi_url.setStyleSheet("font-size: 11px; padding: 2px 4px; border: 1px solid #ccc; border-radius: 3px;")
+        self.txt_wifi_url.returnPressed.connect(self._toggle_wifi_connection)
+
+        self.btn_wifi_connect = QPushButton(_("Connect"))
+        self.btn_wifi_connect.setStyleSheet("font-size: 11px; padding: 2px 8px; font-weight: bold;")
+        self.btn_wifi_connect.clicked.connect(self._toggle_wifi_connection)
+
+        wifi_bar.addWidget(lbl_wifi)
+        wifi_bar.addWidget(self.txt_wifi_url)
+        wifi_bar.addWidget(self.btn_wifi_connect)
+        layout.addLayout(wifi_bar)
+
+        # Wrapped Wi-Fi error label
+        self.lbl_wifi_error = QLabel("")
+        self.lbl_wifi_error.setWordWrap(True)
+        self.lbl_wifi_error.setStyleSheet(
+            "color: #ef5350; font-size: 11px; padding: 3px 6px; "
+            "background: rgba(239, 83, 80, 0.12); border: 1px solid rgba(239, 83, 80, 0.3); border-radius: 3px;"
+        )
+        self.lbl_wifi_error.setVisible(False)
+        layout.addWidget(self.lbl_wifi_error)
+
+        # Oscilloscope waveform canvas
+        self.waveform = _WaveformCanvas(self)
+        layout.addWidget(self.waveform)
+
+        self.set_theme(theme)
+
+    def _toggle_wifi_connection(self):
+        if self.wifi_worker and self.wifi_worker.isRunning():
+            self.disconnect_wifi()
+        else:
+            url = self.txt_wifi_url.text().strip()
+            if url:
+                self.connect_wifi(url)
+
+    def connect_wifi(self, url):
+        """Connects to an ESP32 INMP441 WAV HTTP stream over Wi-Fi."""
+        self.disconnect_wifi()
+        self.wifi_url = url
+        self.txt_wifi_url.setText(url)
+        self.lbl_status.setText(_("● CONNECTING (Wi-Fi)…"))
+        self.lbl_status.setStyleSheet("font-weight: bold; color: #1565c0; font-size: 11px;")
+        self.lbl_status.setToolTip("")
+        self.lbl_wifi_error.setVisible(False)
+        self.btn_wifi_connect.setText(_("Disconnect"))
+
+        self.wifi_worker = WifiAudioWorker(url)
+        self.wifi_worker.pcm_received.connect(self.feed_pcm)
+        self.wifi_worker.connection_status.connect(self._on_wifi_status)
+        self.wifi_worker.start()
+
+    def disconnect_wifi(self):
+        """Disconnects the Wi-Fi audio streaming thread."""
+        if self.wifi_worker:
+            self.wifi_worker.stop()
+            self.wifi_worker = None
+        self.wifi_url = None
+        self.btn_wifi_connect.setText(_("Connect"))
+        self.lbl_status.setText(_("● Audio: Idle"))
+        self.lbl_status.setStyleSheet("font-weight: bold; color: #1565c0; font-size: 11px;")
+        self.lbl_status.setToolTip("")
+        self.lbl_wifi_error.setVisible(False)
+        self.lbl_level.setText("16 kHz | -- dB")
+        self.waveform.reset()
+
+    def _on_wifi_status(self, connected, message):
+        if connected:
+            if message == "Connected":
+                self.lbl_status.setText(_("● LIVE (Wi-Fi) | Audio Monitor"))
+                self.lbl_status.setStyleSheet("font-weight: bold; color: #1b5e20; font-size: 11px;")
+            else:
+                self.lbl_status.setText(_("● CONNECTING (Wi-Fi)…"))
+                self.lbl_status.setStyleSheet("font-weight: bold; color: #1565c0; font-size: 11px;")
+            self.lbl_status.setToolTip("")
+            self.lbl_wifi_error.setVisible(False)
+        else:
+            self.lbl_status.setText(_("● Audio: Disconnected"))
+            self.lbl_status.setStyleSheet("font-weight: bold; color: #c62828; font-size: 11px;")
+            self.lbl_status.setToolTip(str(message))
+            self.btn_wifi_connect.setText(_("Connect"))
+
+            msg_str = str(message)
+            msg_lower = msg_str.lower()
+            if "timeout" in msg_lower or "timed out" in msg_lower:
+                human_err = "⚠️ " + _("Audio connection timed out: Check if audio.start_wifi_stream() is running on the board and IP/port (8081) is correct.")
+            elif "refused" in msg_lower:
+                human_err = "⚠️ " + _("Audio connection refused: The audio streaming server has not started on the board yet.")
+            else:
+                prefix = _("Wi-Fi connection error")
+                err_detail = msg_str[:120] + "…" if len(msg_str) > 120 else msg_str
+                human_err = f"⚠️ {prefix}: {err_detail}"
+
+            self.lbl_wifi_error.setText(human_err)
+            self.lbl_wifi_error.setVisible(True)
+
+    def feed_pcm(self, pcm_bytes):
+        """Decode 16-bit signed LE PCM bytes and update waveform & dB meter."""
+        import math
+        import struct
+
+        n_samples = len(pcm_bytes) // 2
+        if n_samples == 0:
+            return
+        samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
+        # Downsample slightly for crisp oscilloscope rendering
+        step = max(1, n_samples // 128)
+        norm = [samples[i] / 32768.0 for i in range(0, n_samples, step)]
+        sq_sum = sum(v * v for v in norm)
+        rms = math.sqrt(sq_sum / len(norm)) if norm else 0.0
+        db = 20.0 * math.log10(max(rms, 1e-5))
+        self.lbl_level.setText(f"16 kHz | {db:5.1f} dB")
+        self.waveform.push_samples(norm, rms)
+
+    def closeEvent(self, event):
+        self.disconnect_wifi()
+        super().closeEvent(event)
+
+    def set_theme(self, theme):
+        if theme == "night":
+            self.setStyleSheet("background-color: #2b2b2b; color: #ffffff;")
+        else:
+            self.setStyleSheet("background-color: #f7f7f7; color: #222222;")
+        self.waveform.set_theme(theme)
 
 
 class MuFileList(QListWidget):

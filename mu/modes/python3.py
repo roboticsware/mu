@@ -18,6 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 """
 import sys
 import os
+import re
 import logging
 from mu.modes.base import BaseMode
 from mu.modes.api import PYTHON3_APIS, SHARED_APIS, PI_APIS
@@ -135,6 +136,7 @@ class PythonMode(BaseMode):
     description = _("Create code using standard Python 3.")
     icon = "python"
     runner = None
+    audio_pane = None
     has_debugger = True
     kernel_runner = None
     stop_kernel = pyqtSignal()
@@ -245,6 +247,15 @@ class PythonMode(BaseMode):
                 envars=envars,
             )
             self.runner.process.waitForStarted()
+            # Listen for ESP32 INMP441 audio stream URLs printed at runtime
+            try:
+                self.runner.on_append_text.connect(self._on_runner_output)
+            except Exception:
+                pass
+            # Also inspect script source for ESP32 :8081 audio stream URL
+            detected_audio_url = self._detect_esp_audio_url(tab.text())
+            if detected_audio_url:
+                self._open_audio_monitor(detected_audio_url)
             if self.kernel_runner:
                 self.set_buttons(plotter=False)
             elif self.plotter:
@@ -256,11 +267,75 @@ class PythonMode(BaseMode):
         """
         logger.debug("Stopping script.")
         if self.runner:
+            try:
+                self.runner.on_append_text.disconnect(self._on_runner_output)
+            except Exception:
+                pass
             self.runner.stop_process()
             self.runner = None
+        self.remove_audio()
         self.view.remove_python_runner()
         self.set_buttons(plotter=True, repl=True)
         self.return_focus_to_current_tab()
+
+    @staticmethod
+    def _detect_esp_audio_url(text):
+        """
+        Detects an ESP32 INMP441 Wi-Fi audio stream URL (:8081/) in Python
+        source code or runner stdout, ignoring :8081/ai command-only endpoints.
+        """
+        if not text:
+            return None
+        # 1. Explicit literal URL e.g. http://192.168.0.50:8081/
+        m = re.search(
+            r"http://(\d{1,3}(?:\.\d{1,3}){3}):8081/(?!ai\b)",
+            text,
+        )
+        if m:
+            return f"http://{m.group(1)}:8081/"
+        # 2. Variable IP + f-string stream URL pattern (e.g. ESP_IP = "192.168.0.50" + :8081/)
+        if re.search(r":8081/(?!ai\b)", text):
+            ip_m = re.search(
+                r"\b(?:ESP_IP|BOARD_IP|HOST_IP|IP)\s*=\s*['\"](\d{1,3}(?:\.\d{1,3}){3})['\"]",
+                text,
+            )
+            if ip_m:
+                return f"http://{ip_m.group(1)}:8081/"
+        return None
+
+    def _on_runner_output(self, data):
+        """
+        Inspects running Python 3 script stdout for an ESP32 :8081 audio stream URL
+        and opens the AudioPane waveform monitor automatically if not yet open.
+        """
+        if self.audio_pane is not None or not data:
+            return
+        try:
+            text = data.decode("utf-8", "ignore") if isinstance(data, (bytes, bytearray)) else str(data)
+            url = self._detect_esp_audio_url(text)
+            if url:
+                self._open_audio_monitor(url)
+        except Exception:
+            pass
+
+    def _open_audio_monitor(self, url):
+        """Opens the read-only INMP441 Audio Waveform monitor pane for *url*."""
+        if self.audio_pane is None:
+            from mu.interface.panes import AudioPane
+            self.audio_pane = AudioPane(theme=self.view.theme)
+            self.view.add_audio(self.audio_pane, _("INMP441 Audio Waveform (Wi-Fi)"))
+        self.audio_pane.connect_wifi(url)
+
+    def remove_audio(self):
+        """Closes and cleans up the audio waveform monitor pane if open."""
+        if self.audio_pane is not None:
+            self.view.remove_audio()
+            self.audio_pane = None
+
+    def stop(self):
+        """Clean up audio monitor pane when leaving Python 3 mode."""
+        self.remove_audio()
+        super().stop()
 
     def debug(self, event):
         """

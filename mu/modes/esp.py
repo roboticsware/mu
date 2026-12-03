@@ -40,6 +40,7 @@ class ESPMode(MicroPythonMode):
     icon = "esp"
     fs = None
     camera_pane = None
+    audio_pane = None
     running = False
     dtr = False
     rts = False
@@ -81,6 +82,22 @@ class ESPMode(MicroPythonMode):
             except Exception:
                 pass
             self.view.repl_pane.wifi_stream_detected.connect(self.on_wifi_stream_detected)
+            try:
+                self.view.repl_pane.audio_stream_detected.disconnect(self.on_audio_stream_detected)
+            except Exception:
+                pass
+            self.view.repl_pane.audio_stream_detected.connect(self.on_audio_stream_detected)
+
+    def on_audio_stream_detected(self, url):
+        """
+        Called when [Audio] Starting WiFi audio stream at http://... is detected in REPL.
+        Automatically opens the AudioPane waveform monitor and connects to the URL.
+        """
+        if self.audio_pane is None:
+            from mu.interface.panes import AudioPane
+            self.audio_pane = AudioPane(theme=self.view.theme)
+            self.view.add_audio(self.audio_pane, _("INMP441 Audio Waveform (Wi-Fi)"))
+        self.audio_pane.connect_wifi(url)
 
     def on_wifi_stream_detected(self, url):
         """
@@ -123,11 +140,14 @@ class ESPMode(MicroPythonMode):
 
     def remove_camera(self):
         """
-        Closes and cleans up the camera pane if open.
+        Closes and cleans up the camera and audio monitor panes if open.
         """
         if self.camera_pane is not None:
             self.view.remove_camera()
             self.camera_pane = None
+        if self.audio_pane is not None:
+            self.view.remove_audio()
+            self.audio_pane = None
         if hasattr(self.view, "repl_pane") and self.view.repl_pane:
             self.view.repl_pane.camera_streaming = False
             self.view.repl_pane._cam_buffer = b""

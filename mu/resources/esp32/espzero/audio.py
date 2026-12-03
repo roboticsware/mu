@@ -708,9 +708,10 @@ def _url_decode(s):
 
 def _audio_wifi_server_loop(mic, port, chunk_samples):
     """
-    Internal HTTP streaming server loop over Wi-Fi.
-    - ``GET /``       : Streams continuous 16-bit mono WAV PCM audio.
-    - ``GET /ai?...`` : Receives audio AI classification results (e.g. ``?label=clap&score=0.95&action=GO``).
+    Internal non-blocking multi-client HTTP streaming server loop over Wi-Fi.
+    - ``GET /``       : Broadcasts continuous 16-bit mono WAV PCM audio to multiple
+                        concurrent clients (e.g. student Python 3 script + Mu waveform monitor).
+    - ``GET /ai?...`` : Receives audio AI classification results concurrently even while streaming.
     """
     global _audio_streaming_active, _latest_audio_ai
     import socket
@@ -719,10 +720,14 @@ def _audio_wifi_server_loop(mic, port, chunk_samples):
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind(("0.0.0.0", port))
-        s.listen(2)
-        s.settimeout(1.0)
+        s.listen(4)
+        s.setblocking(False)
     except Exception as e:
         print("[Audio] Socket bind error:", e)
+        try:
+            s.close()
+        except Exception:
+            pass
         return
 
     # Infinite/streaming WAV header (data_size = 0xFFFFFFFF) when a hardware mic is attached
@@ -737,105 +742,150 @@ def _audio_wifi_server_loop(mic, port, chunk_samples):
         else None
     )
 
-    while _audio_streaming_active:
-        try:
-            client, addr = s.accept()
-        except OSError:
-            continue
-        except Exception:
-            break
+    stream_clients = []
+    max_clients = 3
 
-        try:
-            client.settimeout(2.0)
-            req = client.recv(1024)
-            if not req:
-                client.close()
-                continue
-
-            req_str = req.decode("latin1", "ignore")
-
-            # Handle AI classification feedback endpoint: GET /ai?label=yes&score=0.92&action=GO
-            if "/ai" in req_str:
-                try:
-                    q_idx = req_str.find("?")
-                    if q_idx != -1:
-                        params = req_str[q_idx + 1 :].split(" ")[0].split("&")
-                        p_dict = {}
-                        for p in params:
-                            if "=" in p:
-                                k, v = p.split("=", 1)
-                                p_dict[k] = _url_decode(v)
-
-                        label = p_dict.get("label", p_dict.get("cmd", None))
-                        action = p_dict.get("action", label)
-                        try:
-                            score = float(p_dict.get("score", 1.0))
-                        except Exception:
-                            score = 1.0
-
-                        ai_dict = dict(p_dict)
-                        ai_dict.update({
-                            "label": label,
-                            "score": score,
-                            "action": action,
-                        })
-                        _latest_audio_ai = ai_dict
-
-                        # Also inject into __main__ for seamless access like vision.py
-                        try:
-                            import __main__
-                            setattr(__main__, "__pc_audio_ai", ai_dict)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-                client.sendall(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: text/plain\r\n"
-                    b"Access-Control-Allow-Origin: *\r\n\r\nOK"
-                )
-                client.close()
-                continue
-
-            if mic is None:
-                client.sendall(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: text/plain\r\n"
-                    b"Connection: close\r\n\r\nespzero audio AI receiver active"
-                )
-                client.close()
-                continue
-
-            # Standard continuous WAV PCM audio stream endpoint
-            client.sendall(
-                b"HTTP/1.1 200 OK\r\n"
-                b"Connection: close\r\n"
-                b"Server: espzero-audio\r\n"
-                b"Content-Type: audio/wav\r\n"
-                b"Cache-Control: no-cache\r\n"
-                b"Access-Control-Allow-Origin: *\r\n\r\n"
-                + wav_stream_header
-            )
-
-            client.settimeout(1.0)
-            while _audio_streaming_active:
-                pcm = mic.read_pcm(samples=chunk_samples)
-                raw = struct.pack("<{}h".format(len(pcm)), *pcm)
-                client.sendall(raw)
-
-        except Exception:
-            pass
-        finally:
+    def _accept_pending():
+        global _latest_audio_ai
+        while True:
             try:
-                client.close()
+                client, addr = s.accept()
+            except OSError:
+                break
+            except Exception:
+                break
+
+            keep_open = False
+            try:
+                client.settimeout(0.5)
+                req = client.recv(1024)
+                if not req:
+                    client.close()
+                    continue
+
+                req_str = req.decode("latin1", "ignore")
+
+                # Handle AI classification feedback endpoint: GET /ai?label=yes&score=0.92&action=GO
+                if "/ai" in req_str:
+                    try:
+                        q_idx = req_str.find("?")
+                        if q_idx != -1:
+                            params = req_str[q_idx + 1 :].split(" ")[0].split("&")
+                            p_dict = {}
+                            for p in params:
+                                if "=" in p:
+                                    k, v = p.split("=", 1)
+                                    p_dict[k] = _url_decode(v)
+
+                            label = p_dict.get("label", p_dict.get("cmd", None))
+                            action = p_dict.get("action", label)
+                            try:
+                                score = float(p_dict.get("score", 1.0))
+                            except Exception:
+                                score = 1.0
+
+                            ai_dict = dict(p_dict)
+                            ai_dict.update({
+                                "label": label,
+                                "score": score,
+                                "action": action,
+                            })
+                            _latest_audio_ai = ai_dict
+
+                            # Also inject into __main__ for seamless access like vision.py
+                            try:
+                                import __main__
+                                setattr(__main__, "__pc_audio_ai", ai_dict)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                    client.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        b"Connection: close\r\n"
+                        b"Access-Control-Allow-Origin: *\r\n\r\nOK"
+                    )
+                    client.close()
+                    continue
+
+                if mic is None:
+                    client.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        b"Connection: close\r\n\r\nespzero audio AI receiver active"
+                    )
+                    client.close()
+                    continue
+
+                # Standard continuous WAV PCM audio stream endpoint
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Connection: close\r\n"
+                    b"Server: espzero-audio\r\n"
+                    b"Content-Type: audio/wav\r\n"
+                    b"Cache-Control: no-cache\r\n"
+                    b"Access-Control-Allow-Origin: *\r\n\r\n"
+                    + wav_stream_header
+                )
+                client.settimeout(0.3)
+                while len(stream_clients) >= max_clients:
+                    old = stream_clients.pop(0)
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                stream_clients.append(client)
+                keep_open = True
             except Exception:
                 pass
+            finally:
+                if not keep_open:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
     try:
-        s.close()
-    except Exception:
-        pass
+        while _audio_streaming_active:
+            _accept_pending()
+
+            if mic is not None and stream_clients:
+                try:
+                    pcm = mic.read_pcm(samples=chunk_samples)
+                    raw = struct.pack("<{}h".format(len(pcm)), *pcm)
+                except Exception:
+                    sleep(0.05)
+                    continue
+
+                dead = []
+                for c in stream_clients:
+                    try:
+                        c.sendall(raw)
+                    except Exception:
+                        dead.append(c)
+                for c in dead:
+                    try:
+                        stream_clients.remove(c)
+                    except ValueError:
+                        pass
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+            else:
+                sleep(0.05)
+    finally:
+        for c in stream_clients:
+            try:
+                c.close()
+            except Exception:
+                pass
+        try:
+            s.close()
+        except Exception:
+            pass
 
 
 def start_wifi_stream(mic=None, port=8081, background=True, chunk_samples=512, sample_rate=16000):

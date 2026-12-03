@@ -313,111 +313,162 @@ def start_stream_to_pc(framesize=None, fps=10, background=True, quality=25):
 
 def _wifi_server_loop(streamer, port, delay, is_modern):
     """
-    Internal HTTP MJPEG streaming server loop over Wi-Fi.
-    Also handles /ai endpoint for receiving MediaPipe AI coordinates wirelessly.
+    Internal non-blocking multi-client HTTP MJPEG streaming server loop over Wi-Fi.
+    Handles /ai endpoint concurrently even while streaming video to one or more clients.
     """
-    global _streaming_active, _last_jpeg
+    global _streaming_active, _last_jpeg, _latest_ai_data
     import socket
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind(('0.0.0.0', port))
-        s.listen(2)
-        s.settimeout(1.0)
+        s.listen(4)
+        s.setblocking(False)
     except Exception as e:
         print("[Vision] Socket bind error:", e)
+        try:
+            s.close()
+        except Exception:
+            pass
         return
 
-    while _streaming_active:
-        try:
-            client, addr = s.accept()
-        except OSError:
-            continue
-        except Exception:
-            break
+    stream_clients = []
+    max_clients = 3
 
-        try:
-            client.settimeout(2.0)
-            req = client.recv(1024)
-            if not req:
-                client.close()
-                continue
+    def _accept_pending():
+        global _latest_ai_data
+        while True:
+            try:
+                client, addr = s.accept()
+            except OSError:
+                break
+            except Exception:
+                break
 
-            req_str = req.decode('latin1', 'ignore')
+            keep_open = False
+            try:
+                client.settimeout(0.5)
+                req = client.recv(1024)
+                if not req:
+                    client.close()
+                    continue
 
-            # Handle AI coordinate feedback endpoint: GET /ai?x=120&y=80&det=1
-            if "/ai" in req_str:
+                req_str = req.decode('latin1', 'ignore')
+
+                # Handle AI coordinate feedback endpoint: GET /ai?x=120&y=80&det=1
+                if "/ai" in req_str:
+                    try:
+                        q_idx = req_str.find("?")
+                        if q_idx != -1:
+                            params = req_str[q_idx+1:].split(" ")[0].split("&")
+                            p_dict = {}
+                            for p in params:
+                                if "=" in p:
+                                    k, v = p.split("=", 1)
+                                    p_dict[k] = int(v) if v.isdigit() else v
+
+                            hx = p_dict.get("hand_x", p_dict.get("x", 0))
+                            hy = p_dict.get("hand_y", p_dict.get("y", 0))
+                            det = bool(p_dict.get("det", p_dict.get("detected", 1)))
+
+                            import __main__
+                            ai_dict = getattr(__main__, "__pc_ai_data", {})
+                            if not isinstance(ai_dict, dict):
+                                ai_dict = {}
+                            ai_dict.update(p_dict)
+                            ai_dict["hand_x"] = hx
+                            ai_dict["hand_y"] = hy
+                            ai_dict["hand_detected"] = det
+                            __main__.__pc_ai_data = ai_dict
+                            _latest_ai_data = ai_dict
+                    except Exception:
+                        pass
+
+                    client.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        b"Connection: close\r\n"
+                        b"Access-Control-Allow-Origin: *\r\n\r\nOK"
+                    )
+                    client.close()
+                    continue
+
+                # Standard MJPEG streaming endpoint
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Connection: close\r\n"
+                    b"Server: espzero-vision\r\n"
+                    b"Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                    b"Access-Control-Allow-Origin: *\r\n\r\n"
+                )
+                client.settimeout(0.5)
+                while len(stream_clients) >= max_clients:
+                    old = stream_clients.pop(0)
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                stream_clients.append(client)
+                keep_open = True
+            except Exception:
+                pass
+            finally:
+                if not keep_open:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+
+    try:
+        while _streaming_active:
+            _accept_pending()
+
+            if stream_clients:
                 try:
-                    q_idx = req_str.find("?")
-                    if q_idx != -1:
-                        params = req_str[q_idx+1:].split(" ")[0].split("&")
-                        p_dict = {}
-                        for p in params:
-                            if "=" in p:
-                                k, v = p.split("=", 1)
-                                p_dict[k] = int(v) if v.isdigit() else v
-
-                        hx = p_dict.get("hand_x", p_dict.get("x", 0))
-                        hy = p_dict.get("hand_y", p_dict.get("y", 0))
-                        det = bool(p_dict.get("det", p_dict.get("detected", 1)))
-
-                        import __main__
-                        ai_dict = getattr(__main__, "__pc_ai_data", {})
-                        if not isinstance(ai_dict, dict):
-                            ai_dict = {}
-                        ai_dict.update(p_dict)
-                        ai_dict["hand_x"] = hx
-                        ai_dict["hand_y"] = hy
-                        ai_dict["hand_detected"] = det
-                        __main__.__pc_ai_data = ai_dict
-                        global _latest_ai_data
-                        _latest_ai_data = ai_dict
+                    if is_modern:
+                        buf = streamer.capture_jpeg()
+                    else:
+                        buf = streamer.capture()
                 except Exception:
-                    pass
-
-                client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n\r\nOK")
-                client.close()
-                continue
-
-            # Standard MJPEG streaming endpoint
-            client.sendall(
-                b"HTTP/1.1 200 OK\r\n"
-                b"Connection: close\r\n"
-                b"Server: espzero-vision\r\n"
-                b"Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
-                b"Access-Control-Allow-Origin: *\r\n\r\n"
-            )
-
-            client.settimeout(1.0)
-            while _streaming_active:
-                if is_modern:
-                    buf = streamer.capture_jpeg()
-                else:
-                    buf = streamer.capture()
+                    buf = None
 
                 if buf:
                     _last_jpeg = bytes(buf)
-                    header = (
+                    packet = (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"
                         b"Content-Length: " + str(len(buf)).encode() + b"\r\n\r\n"
+                        + buf + b"\r\n"
                     )
-                    client.sendall(header + buf + b"\r\n")
+                    dead = []
+                    for c in stream_clients:
+                        try:
+                            c.sendall(packet)
+                        except Exception:
+                            dead.append(c)
+                    for c in dead:
+                        try:
+                            stream_clients.remove(c)
+                        except ValueError:
+                            pass
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
                 time.sleep(delay)
-
-        except Exception:
-            pass
-        finally:
+            else:
+                time.sleep(0.05)
+    finally:
+        for c in stream_clients:
             try:
-                client.close()
+                c.close()
             except Exception:
                 pass
-
-    try:
-        s.close()
-    except Exception:
-        pass
+        try:
+            s.close()
+        except Exception:
+            pass
 
 
 def start_wifi_stream(port=8080, fps=10, background=True, framesize=None, quality=70):
